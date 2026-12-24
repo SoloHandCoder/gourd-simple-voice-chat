@@ -1,0 +1,25 @@
+[package]
+name = "simple-voice-chat"
+version = "0.1.0"
+edition = "2024"
+description = "Lets players with the mod Simple Voice Chat hear each other"
+repository = "https://github.com/SoloHandCoder/gourd-simple-voice-chat"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+gourd-plugin = { git = "https://github.com/SoloHandCoder/gourd" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+# Those with a real server are a package of their own, because they build the whole server
+[workspace]
+exclude = ["server-tests"]
