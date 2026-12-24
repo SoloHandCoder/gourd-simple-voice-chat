@@ -52,6 +52,7 @@ pub enum News {
     /// No sign of life; needs a new key.
     TimedOut(u128),
     Flood(u128),
+    TooSlow,
     /// Milliseconds there and back on average.
     Tested {
         player: u128,
@@ -73,11 +74,17 @@ pub struct Counts {
     pub repeated: u64,
     pub flood: u64,
     pub broken: u64,
+    /// Voices that were left out, because the computer is too slow for all of them.
+    pub late: u64,
 }
 
 /// Honest clients send 50 voice packets per second, and a few others. After a hiccup many can arrive at once.
 const PER_SECOND: u32 = 100;
 const AT_ONCE: u32 = 250;
+/// If passing on what waits takes longer than this, voices are left out. Otherwise all would hear everything later and later.
+const MAX_WAIT: Duration = Duration::from_millis(100);
+/// Between two messages about that.
+const TELL_TOO_SLOW: Duration = Duration::from_secs(600);
 const TOOL_PINGS_PER_SECOND: u32 = 50;
 const TEST_PINGS: u32 = 20;
 const TEST_INTERVAL: Duration = Duration::from_millis(50);
@@ -120,6 +127,10 @@ struct Hub {
     index: HashMap<u128, usize>,
     counts: Counts,
     tools: Bucket,
+    /// What passing on one voice packet took lately, on average.
+    cost: Duration,
+    /// How many were too late when the main part was told, and when that was.
+    told_late: (u64, Option<Duration>),
 }
 
 /// Starts the worker.
@@ -138,7 +149,17 @@ pub fn work(worker: Worker, settings: Settings) -> Result {
 
     let keep_alive = Duration::from_millis(settings.keep_alive);
     let tools = Bucket::new(TOOL_PINGS_PER_SECOND, TOOL_PINGS_PER_SECOND);
-    let hub = Hub { settings, main, socket, peers: vec![], index: HashMap::new(), counts: Counts::default(), tools };
+    let hub = Hub {
+        settings,
+        main,
+        socket,
+        peers: vec![],
+        index: HashMap::new(),
+        counts: Counts::default(),
+        tools,
+        cost: Duration::ZERO,
+        told_late: (0, None),
+    };
     let hub = Rc::new(RefCell::new(hub));
 
     let h = hub.clone();
@@ -300,6 +321,11 @@ impl Hub {
             return;
         }
         let Some(mouth) = p.person else { return };
+        let start = clock();
+        if self.cost * self.socket.waiting() > MAX_WAIT {
+            self.counts.late += 1;
+            return;
+        }
         let s = &self.settings;
         let distance = if mic.whispering { s.whisper } else { s.distance };
         // the same for all listeners, only the encryption differs
@@ -318,6 +344,7 @@ impl Hub {
         }
         self.counts.heard += 1;
         self.counts.sent += sent;
+        self.cost = (self.cost * 15 + clock().saturating_sub(start)) / 16;
     }
 
     /// Sends signs of life, and notices who gives none.
@@ -332,6 +359,12 @@ impl Hub {
                 Some(a) => p.send(self.socket, a, &[udp::KEEP_ALIVE]),
                 None => {}
             }
+        }
+        let (late, told) = self.told_late;
+        // a few after a hiccup are normal
+        if self.counts.late > late + 100 && told.is_none_or(|t| now.saturating_sub(t) > TELL_TOO_SLOW) {
+            self.told_late = (self.counts.late, Some(now));
+            self.tell(&News::TooSlow);
         }
         for player in gone {
             self.remove(player);

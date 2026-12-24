@@ -382,7 +382,8 @@ impl Player {
         };
         self.states.insert(id, state);
     }
-    fn got_packet(&mut self, data: &[u8]) {
+    /// Takes a packet of the server.
+    pub fn got_packet(&mut self, data: &[u8]) {
         let at = Instant::now();
         let mut r = Reader::new(data);
         assert_eq!(r.u8().unwrap(), 255);

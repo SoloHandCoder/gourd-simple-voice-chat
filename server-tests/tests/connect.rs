@@ -162,3 +162,22 @@ fn measures_a_connection() {
     let mut plain = Player::join(&h, "Plain");
     plain.command("voicechat test Plain", "doesn't have the mod");
 }
+
+#[test]
+fn joins_in_the_first_moment() {
+    for _ in 0..8 {
+        let h = host("");
+        Player::talker(&h, "Alice");
+    }
+}
+#[test]
+fn logs_in_twice() {
+    let h = host("");
+    let mut a = Player::talker(&h, "Alice");
+    let mut b = Player::talker(&h, "Bob");
+    let mut again = Player::talker(&h, "Alice");
+    a.wait_kick();
+    b.wait("Alice", |b| b.state_of("Alice").is_some_and(|s| s.flags == 0));
+    again.sync();
+    assert!(hears(&mut again, &mut b).is_some() && hears(&mut b, &mut again).is_some());
+}

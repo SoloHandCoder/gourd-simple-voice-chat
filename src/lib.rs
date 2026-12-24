@@ -187,6 +187,9 @@ impl App {
     }
     fn joined(&mut self, player: Player) {
         let uuid = id_of(player);
+        if self.members.get(&uuid).is_some_and(|m| m.player == player) {
+            return; // someone who was faster than the start of the plugin
+        }
         let mut m = Member {
             player,
             state: State { uuid, name: player.name(), ..State::default() },
@@ -203,9 +206,11 @@ impl App {
     }
     fn left(&mut self, player: Player) {
         let uuid = id_of(player);
-        if self.members.remove(&uuid).is_none() {
+        // someone who logs in again replaces themself
+        if self.members.get(&uuid).is_none_or(|m| m.player != player) {
             return;
         }
+        self.members.remove(&uuid);
         self.order(&Order::Remove(uuid));
         self.send_all(channel::REMOVE_STATE, &PacketWriter::new().uuid(uuid).finish());
         self.clean_groups();
@@ -278,6 +283,10 @@ impl App {
                 let name = self.members.get(&uuid).map_or("Someone", |m| &m.state.name);
                 warn!("{name} sends far too many voice packets. The rest is ignored.");
             }
+            News::TooSlow => warn!(
+                "More people talk near each other than this computer can keep up with. Some of what they say is left out. \
+                 Lower max_voice_distance in config.toml if that happens often."
+            ),
             News::Tested { player, id, sent, received, ms } => {
                 let Some(asker) = self.tests.remove(&id) else { return };
                 let name = self.members.get(&player).map_or("They", |m| &m.state.name);
@@ -400,6 +409,7 @@ impl App {
     // ---- what clients want ----
 
     fn payload(&mut self, name: &str, player: Player, data: &[u8]) {
+        self.joined(player); // usually long ago
         let uuid = id_of(player);
         let Some(m) = self.members.get_mut(&uuid) else { return };
         if !m.payloads.take(clock()) {

@@ -1,23 +1,24 @@
 //! How long voices take, and what many of them cost. Shows numbers with:
 //! `cargo test --release --test load -- --nocapture --ignored`
 use server_tests::*;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Computing time of all threads whose name begins so, in seconds.
-fn cpu(thread: &str) -> f64 {
-    let mut ticks = 0;
+/// Computing time of all threads whose name begins so, in seconds: their own, and in the system for them.
+fn cpu(thread: &str) -> [f64; 2] {
+    let mut ticks = [0; 2];
     for t in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
         let Ok(stat) = std::fs::read_to_string(t.path().join("stat")) else { continue };
         let Some((head, rest)) = stat.rsplit_once(") ") else { continue };
         if head.split_once('(').is_some_and(|(_, name)| name.starts_with(thread)) {
             let f: Vec<&str> = rest.split(' ').collect();
-            ticks += f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap();
+            (0..2).for_each(|i| ticks[i] += f[11 + i].parse::<u64>().unwrap());
         }
     }
-    ticks as f64 / 100.0
+    ticks.map(|t| t as f64 / 100.0)
 }
-fn threads() -> Vec<(String, f64)> {
+fn threads() -> Vec<(String, [f64; 2])> {
     let names = std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten();
     let mut names: Vec<String> = names.filter_map(|t| Some(std::fs::read_to_string(t.path().join("comm")).ok()?.trim().to_owned())).collect();
     names.sort();
@@ -52,63 +53,77 @@ fn delay() {
 
 #[test]
 #[ignore = "takes long, and is only for its numbers"]
-fn fifty_speakers() {
+fn fifty_listeners() {
+    for speakers in [5, 50] {
+        measure(speakers);
+    }
+}
+/// 50 people who all hear each other, and so many of them speak at the same time.
+fn measure(speakers: usize) {
     const PEOPLE: usize = 50;
     const TIME: Duration = Duration::from_secs(10);
-    let h = host("");
+    let h = host_with("", |c| c.max_players = 100);
     let mut all: Vec<Player> = (0..PEOPLE).map(|i| Player::talker(&h, &format!("P{i}"))).collect();
-    all[0].sync();
     all.iter_mut().for_each(|p| {
         p.pump();
         p.heard.clear();
+        p.udp.set_nonblocking(false).unwrap();
+        p.udp.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
     });
     let before = threads();
     let start = Instant::now();
-    let (stop, heard, worst, sum) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
-    let mut said = 0;
+    let (stop, heard) = (AtomicBool::new(false), AtomicU64::new(0));
+    let ears: Vec<_> = all.iter().map(|p| p.udp.try_clone().unwrap()).collect();
+    // when each packet was sent, and what the first player got when
+    let (mut sent, first) = (vec![], Mutex::new(vec![]));
+    let mut took = 0.0;
     std::thread::scope(|s| {
-        // listeners on threads of their own, so that they don't count as delay
-        for p in &all {
-            let (udp, key) = (p.udp.try_clone().unwrap(), p.secret.as_ref().unwrap().key);
-            let _ = key;
-            let (stop, heard, worst, sum) = (&stop, &heard, &worst, &sum);
+        for (i, udp) in ears.into_iter().enumerate() {
+            let (stop, heard, first) = (&stop, &heard, &first);
             s.spawn(move || {
                 let mut buf = [0; 4096];
                 while !stop.load(Ordering::Relaxed) {
-                    while let Ok(n) = udp.recv(&mut buf) {
-                        // voices are the only packets of this size
-                        if n > 100 {
-                            heard.fetch_add(1, Ordering::Relaxed);
+                    let Ok(n) = udp.recv(&mut buf) else { continue };
+                    // voices are the only packets of this size
+                    if n > 100 {
+                        heard.fetch_add(1, Ordering::Relaxed);
+                        if i == 0 {
+                            first.lock().unwrap().push((Instant::now(), buf[..n].to_vec()));
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(2));
                 }
-                let _ = (worst, sum);
             });
         }
-        let mut next = start;
+        // like real players, they don't all speak at the same moment
+        let gap = Duration::from_millis(20) / speakers as u32;
         while start.elapsed() < TIME {
-            for (i, p) in all.iter_mut().enumerate() {
-                p.say(i as u8);
-                said += 1;
-                if said % 10 == 0 {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-            next += Duration::from_millis(20);
-            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            let i = sent.len() % speakers;
+            std::thread::sleep((start + gap * sent.len() as u32).saturating_duration_since(Instant::now()));
+            sent.push(Instant::now());
+            all[i].say(i as u8);
         }
+        took = start.elapsed().as_secs_f64();
         std::thread::sleep(Duration::from_millis(500));
         stop.store(true, Ordering::Relaxed);
     });
-    let took = start.elapsed().as_secs_f64();
-    let heard = heard.load(Ordering::Relaxed);
-    println!("{said} packets in {took:.1} s, heard {heard} of {} times", said * (PEOPLE - 1));
-    for (name, after) in threads() {
-        let used = after - before.iter().find(|b| b.0 == name).map_or(0.0, |b| b.1);
-        if used > 0.05 {
-            println!("{name}: {:.0}% of a core", used / took * 100.0);
+    let wanted = sent.len() * (PEOPLE - 1);
+    println!("{speakers} of {PEOPLE} speak: {} packets in {took:.1} s, heard {} of {wanted} times", sent.len(), heard.load(Ordering::Relaxed));
+    let mut delays = vec![];
+    for (at, packet) in first.into_inner().unwrap() {
+        let p = &mut all[0];
+        p.got_packet(&packet);
+        if let Some(h) = p.heard.pop() {
+            delays.push(at - sent[(h.number as usize - 1) * speakers + h.audio[1] as usize]);
         }
     }
-    println!("{}", all[0].command("voicechat status", "Ignored:"));
+    delays.sort();
+    let at = |part: usize| delays[(delays.len() - 1) * part / 100];
+    println!("delay: median {:?}, 99% under {:?}, worst {:?}", at(50), at(99), at(100));
+    for (name, after) in threads() {
+        let before = before.iter().find(|b| b.0 == name).map_or([0.0; 2], |b| b.1);
+        let [own, system] = [0, 1].map(|i| (after[i] - before[i]) / took * 100.0);
+        if own + system > 0.5 {
+            println!("{name}: {:.0}% of a core, {system:.0}% of that in the system", own + system);
+        }
+    }
 }

@@ -113,6 +113,9 @@ impl App {
         Ok(())
     }
     fn invite(&mut self, from: Player, to: Player) -> Result {
+        if from == to {
+            return Err("You can't invite yourself".into());
+        }
         let (me, them) = (self.with_mod(from)?, self.with_mod(to)?);
         let group = self.members[&me].state.group.and_then(|id| self.groups.iter().find(|g| g.id == id));
         let group = group.ok_or("You are not in a group")?;
@@ -180,7 +183,8 @@ impl App {
             lines.push(format!("&7Muted: {}", muted.join(", ")));
         }
         lines.push(format!("&7{} voice packets, passed on {} times", c.heard, c.sent));
-        let bad = format!("&7Ignored: {} foreign, {} repeated, {} too many, {} broken", c.foreign, c.repeated, c.flood, c.broken);
+        let bad =
+            format!("&7Ignored: {} foreign, {} repeated, {} too many, {} broken, {} too late", c.foreign, c.repeated, c.flood, c.broken, c.late);
         lines.push(bad);
         tell(who, lines.join("\n"));
     }

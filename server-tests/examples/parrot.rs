@@ -32,12 +32,18 @@ fn main() {
     p.request(21);
     p.connect();
     println!("The parrot is connected to the voice chat");
+    let mut secrets = p.secrets;
     let mut waiting = std::collections::VecDeque::new();
     let (start, mut last, mut said, mut heard) = (Instant::now(), Instant::now(), 0, 0);
     loop {
         p.pump();
         assert!(p.kicked.is_none(), "{:?}", p.kicked);
         p.signals.clear();
+        if p.secrets > secrets {
+            println!("A new connection");
+            p.connect();
+            secrets = p.secrets;
+        }
         for h in p.heard.drain(..) {
             heard += 1;
             waiting.push_back((h.at + Duration::from_secs(1), h.audio));

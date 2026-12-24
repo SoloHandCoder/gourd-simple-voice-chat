@@ -133,6 +133,7 @@ fn commands() {
     let (mut a, mut b) = pair(&h);
     a.command("voicechat leave", "not in a group");
     a.command("voicechat invite Bob", "not in a group");
+    a.command("voicechat invite Alice", "can't invite yourself");
     a.command("voicechat join Nowhere", "no such group");
     let g = a.create_group("Best friends", Some("pass word"), 0);
     b.command("voicechat join Best friends wrong", "not the password");
