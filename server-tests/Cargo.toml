@@ -1,0 +1,30 @@
+[package]
+name = "server-tests"
+version = "0.0.0"
+edition = "2024"
+description = "Tests of the plugin in a real server, with made-up players"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+gourd-bot = { git = "https://github.com/SoloHandCoder/gourd" }
+gourd-data = { git = "https://github.com/SoloHandCoder/gourd" }
+gourd-protocol = { git = "https://github.com/SoloHandCoder/gourd" }
+gourd-server = { git = "https://github.com/SoloHandCoder/gourd" }
+aes-gcm = "0.10"
+rand = "0.9"
+toml = "0.9"
+tracing-subscriber = "0.3"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+# Delays mean little if everything is slow
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[workspace]
