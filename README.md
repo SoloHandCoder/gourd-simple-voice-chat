@@ -114,3 +114,7 @@ To try a server alone, let a parrot join, who repeats what it hears after a seco
 ```
 cargo run --release --example parrot 127.0.0.1:25565
 ```
+
+## License
+
+[MIT](LICENSE). Written from scratch and contains no code of the [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) mod. Not made or approved by its author, Mojang or Microsoft.
