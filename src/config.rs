@@ -1,5 +1,5 @@
 //! `plugins/<name>/config.toml`. The names are those of the mod's own server settings, so that they can be copied.
-use crate::wire::GroupType;
+use crate::wire::{GroupType, OLDEST, VERSION};
 use gourd_plugin::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -69,8 +69,10 @@ config! {
         /// How many seconds the mod has to say that it is there, if force_voice_chat is true.
         pub login_timeout: u32 = 10,
 
-        /// Also talk to clients with version 2.6.x of the mod. That version can't prove its address, which someone who can listen
-        /// in on the connection could use to send voices elsewhere (but not to understand them).
+        /// Versions 2.6.x and 2.7.x of the mod always work. If true, 2.5.x does, too. Its encryption is weaker: nobody can simply
+        /// listen in, but somebody who controls the line of such a player, for example a strange Wi-Fi, could disturb what they
+        /// say, and with a lot of effort find out what they hear, also from others. Only Minecraft 1.21.2, 1.21.3 and 1.21.6 have
+        /// no newer mod.
         pub backwards_compatibility: bool = false,
         /// Answer tools that ask whether the voice port can be reached.
         pub allow_pings: bool = true,
@@ -108,8 +110,13 @@ impl Config {
     /// What the client is told when it asks for its key.
     pub fn secret(&self, key: [u8; 16], connection: u128, player: u128, version: i32) -> Vec<u8> {
         let w = PacketWriter::new().bytes(&key);
-        let w = if version == crate::wire::OLDER { w } else { w.uuid(connection) };
-        let w = w.i32(self.port.into()).uuid(player).u8(self.codec as u8).i32(self.mtu_size).f64(self.max_voice_distance);
-        w.i32(self.keep_alive as i32).bool(self.enable_groups).string(&self.voice_host).bool(self.allow_recording).finish()
+        let w = if version < VERSION { w } else { w.uuid(connection) };
+        let (mut port, mut host) = (self.port, self.voice_host.as_str());
+        // that one doesn't know that the host can be only a port
+        if let (OLDEST, Ok(p)) = (version, host.parse()) {
+            (port, host) = (p, "");
+        }
+        let w = w.i32(port.into()).uuid(player).u8(self.codec as u8).i32(self.mtu_size).f64(self.max_voice_distance);
+        w.i32(self.keep_alive as i32).bool(self.enable_groups).string(host).bool(self.allow_recording).finish()
     }
 }

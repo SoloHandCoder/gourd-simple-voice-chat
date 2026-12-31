@@ -1,6 +1,6 @@
 //! `/voicechat`
 use crate::voice::{Counts, Order};
-use crate::wire::{MOD_NAME, OLDER};
+use crate::wire::{MOD_NAME, VERSION, mod_version};
 use crate::{ADMIN, App, Asker, Mute, id_of, tell};
 use gourd_plugin::*;
 use std::cell::RefCell;
@@ -162,10 +162,10 @@ impl App {
         for m in self.members.values() {
             let s = &m.state;
             let what = match m.version {
-                None => "&8without the mod",
-                Some(_) if !s.connected => "&cnot connected",
-                Some(OLDER) => "&aconnected &7(version 2.6)",
-                Some(_) => "&aconnected",
+                None => "&8without the mod".into(),
+                Some(_) if !s.connected => "&cnot connected".into(),
+                Some(VERSION) => "&aconnected".into(),
+                Some(v) => format!("&aconnected &7(mod {})", mod_version(v)),
             };
             let mut more = String::new();
             for (on, text) in

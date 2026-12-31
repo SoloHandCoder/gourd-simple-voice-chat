@@ -1,19 +1,31 @@
 //! What the bytes mean, see `docs/PROTOCOL.md`.
 use gourd_plugin::*;
 
-/// The version of the protocol, and what the mod calls itself where that version is spoken.
+/// The version of the protocol. Those before are for clients with an older mod; 19 was only used while 2.6.0 was being made.
 pub const VERSION: i32 = 21;
-pub const MOD_VERSION: &str = "2.7.x";
-pub const MOD_NAME: &str = "Simple Voice Chat";
-/// The version before, for clients with 2.6.x. Optional, because it can't check addresses.
 pub const OLDER: i32 = 20;
+/// Optional, because its encryption doesn't notice changes.
+pub const OLDEST: i32 = 18;
+pub const MOD_NAME: &str = "Simple Voice Chat";
+
+/// What the mod calls itself where this version is spoken.
+pub fn mod_version(version: i32) -> &'static str {
+    match version {
+        ..OLDEST => "before 2.5",
+        OLDEST => "2.5.x",
+        19 => "a test version of 2.6.0",
+        OLDER => "2.6.x",
+        VERSION => "2.7.x",
+        _ => "after 2.7",
+    }
+}
 
 /// Names of the channels.
 pub mod channel {
     // from clients
     pub const REQUEST_SECRET: &str = "voicechat:request_secret";
     pub const CLIENT_STATE: &str = "voicechat:client_state";
-    /// The same in version 20.
+    /// The same before version 21.
     pub const UPDATE_STATE: &str = "voicechat:update_state";
     pub const CREATE_GROUP: &str = "voicechat:create_group";
     pub const SET_GROUP: &str = "voicechat:set_group";
@@ -23,6 +35,9 @@ pub mod channel {
     pub const STATE: &str = "voicechat:state";
     pub const STATES: &str = "voicechat:states";
     pub const REMOVE_STATE: &str = "voicechat:remove_state";
+    // the same two in version 18, which has none to remove one
+    pub const OLD_STATE: &str = "voicechat:player_state";
+    pub const OLD_STATES: &str = "voicechat:player_states";
     pub const ADD_GROUP: &str = "voicechat:add_group";
     pub const REMOVE_GROUP: &str = "voicechat:remove_group";
     pub const JOINED_GROUP: &str = "voicechat:joined_group";
@@ -66,7 +81,7 @@ pub struct State {
 }
 impl State {
     pub fn write(&self, w: PacketWriter, version: i32) -> PacketWriter {
-        if version == OLDER {
+        if version < VERSION {
             let w = w.bool(self.disabled || self.force_disabled).bool(!self.connected).uuid(self.uuid).string(&self.name);
             return optional(w, self.group);
         }
@@ -105,7 +120,7 @@ pub fn read_version(data: &[u8]) -> Result<i32> {
 /// Muted and disabled.
 pub fn read_client_state(data: &[u8], version: i32) -> Result<(bool, bool)> {
     let mut r = PacketReader::new(data);
-    let v = (version != OLDER && r.bool()?, r.bool()?);
+    let v = (version == VERSION && r.bool()?, r.bool()?);
     end(r, v)
 }
 pub fn read_create_group(data: &[u8]) -> Result<(String, Option<String>, GroupType)> {
@@ -206,6 +221,7 @@ mod tests {
         assert!(read_version(&[0, 0, 21]).is_err() && read_version(&[0, 0, 0, 21, 0]).is_err());
         assert_eq!(read_client_state(&[1, 0], VERSION).unwrap(), (true, false));
         assert_eq!(read_client_state(&[1], OLDER).unwrap(), (false, true));
+        assert_eq!(read_client_state(&[1], OLDEST).unwrap(), (false, true));
         let group = PacketWriter::new().string("Hi").bool(true).string("pw").i16(2).finish();
         assert_eq!(read_create_group(&group).unwrap(), ("Hi".into(), Some("pw".into()), GroupType::Isolated));
         for cut in 0..group.len() {
@@ -217,10 +233,12 @@ mod tests {
         assert!(read_create_group(&long).is_err());
     }
     #[test]
-    fn states_of_both_versions() {
+    fn states_of_all_versions() {
         let s = State { uuid: 5, name: "Al".into(), muted: true, force_disabled: true, group: Some(9), ..State::default() };
         let id = |n: u8| [vec![0; 15], vec![n]].concat();
         assert_eq!(s.write(PacketWriter::new(), VERSION).finish(), [vec![1 | 8 | 16 | 32], id(5), vec![2, b'A', b'l'], id(9)].concat());
-        assert_eq!(s.write(PacketWriter::new(), OLDER).finish(), [vec![1, 1], id(5), vec![2, b'A', b'l', 1], id(9)].concat());
+        for old in [OLDEST, OLDER] {
+            assert_eq!(s.write(PacketWriter::new(), old).finish(), [vec![1, 1], id(5), vec![2, b'A', b'l', 1], id(9)].concat());
+        }
     }
 }

@@ -111,12 +111,47 @@ Things a changed client could do to others, if the server passed on everything:
 - Whispers sent to everyone in the normal distance could be made audible by a changed client. The same with spectators, whom
   normal players don't see and therefore don't hear.
 
-## Version 20 (mod 2.6.x)
+## Older versions
+
+| Version | Mod | For Minecraft (of those that can join) |
+|---|---|---|
+| 21 | 2.7.x | 1.21, 1.21.1, 1.21.4, 1.21.5, 1.21.7, 1.21.8, 1.21.10, 1.21.11, 26.1 and newer |
+| 20 | 2.6.x | the same, and 1.21.9 (up to 2.6.5) |
+| 18 | 2.5.x | 1.21 to 1.21.8. For 1.21.2, 1.21.3 and 1.21.6 there is nothing newer |
+
+19 was used only while 2.6.0 was being made.
+
+### Version 20 (mod 2.6.x)
 
 Differences, as far as the plugin supports them:
 
 - UDP packets begin with the uuid of the *player* instead of the connection id, and `secret` has no connection id.
-- `authenticate` contains the uuid of the player and the key; its ack and the connection check are empty. The server can't tell
-  whether the address is real.
+- `authenticate` contains the uuid of the player and the key; its ack and the connection check are empty. So by themselves
+  these packets don't show whether the address is real.
 - The client sends `update_state` (bool disabled) instead of `client_state`.
 - A state is: bool disabled, bool not connected, uuid, string name, optional uuid group. The flags for muting don't exist.
+
+**How the address is proven anyway.** Both older versions send a ping back unchanged, also before they are connected. So the plugin
+answers `authenticate` with a ping whose uuid is a new secret for this address. Only when the same uuid comes back from there, the ack
+follows, and only then the connection check counts:
+
+```
+  | ~~ authenticate (player, key) ~~~~~~~~> |  once per second until answered
+  | <~~~~~~~~~~~~~~~~~~~~ ping (secret) ~~~ |  smaller than the question
+  | ~~ ping (secret) ~~~~~~~~~~~~~~~~~~~~~> |
+  | <~~~~~~~~~~~~~~~~~ authenticate ack ~~~ |
+  | ~~ connection check ~~~~~~~~~~~~~~~~~~> |
+  | <~~~~~~~~~~~ connection check ack ~~~~~ |
+```
+
+That is as good as the nonce of version 21: whoever isn't at that address doesn't get the secret, and voices go nowhere before.
+
+### Version 18 (mod 2.5.x)
+
+Like version 20, and:
+
+- *sealed* is a 16 byte random start and AES-128-CBC with PKCS#7 padding. Nothing proves that a packet wasn't changed. Somebody who can
+  change packets on the way can disturb voices, and can learn from the client's reactions to many changed packets what was in one. The
+  server can't do anything about that, so this version needs `backwards_compatibility = true`.
+- The voice host can't be only a port. Then the port in `secret` has to be that one, and the host empty.
+- `state` and `states` are called `player_state` and `player_states`. There is no `remove_state`: who leaves becomes "not connected".

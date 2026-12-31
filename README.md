@@ -9,7 +9,8 @@ This is an independent plugin. It has nothing to do with the makers of the mod a
 ## What you need
 
 - A Gourd server.
-- Every player who wants to talk: Minecraft Java Edition with the mod, version **2.7.x** (Fabric, NeoForge, ...).
+- Every player who wants to talk: Minecraft Java Edition with the mod, version **2.6.x** or **2.7.x** (Fabric, NeoForge, ...). See
+  [which versions work](#which-versions-work).
 - A UDP port that players can reach. The mod's usual one is **24454**.
 
 ## Install
@@ -50,6 +51,35 @@ For operators:
 | `/voicechat mute <player> [minutes]` | nobody hears them, also after a restart |
 | `/voicechat unmute <player>` | they may speak again |
 
+## Which versions work
+
+Players can have different versions of the mod and still talk to each other.
+
+| Version of the mod | Works? |
+|---|---|
+| 2.7.x | yes |
+| 2.6.x | yes |
+| 2.5.x | only if you allow it, see below |
+| older | no |
+
+**Older versions of Minecraft** work, too: put the plugin [ViaVersion](https://github.com/SoloHandCoder/gourd-viaversion) into the
+folder `plugins` as well, and do what its README says (it needs `translate = true`). Then everybody from Minecraft 1.21 on can join, and
+talk. The voice chat itself needs no setting for that.
+Every player takes the mod for *their* version of Minecraft:
+
+| Minecraft | Newest mod for it | |
+|---|---|---|
+| 26.1 and newer, 1.21.11, 1.21.10, 1.21.8, 1.21.7, 1.21.5, 1.21.4, 1.21.1, 1.21 | 2.7.x | works |
+| 1.21.9 | 2.6.x | works |
+| 1.21.6, 1.21.3, 1.21.2 | 2.5.x | only if you allow it |
+
+In December 2026 there are only test versions of 2.7.x, so most players have 2.6.x. That is fine.
+
+**To allow 2.5.x**, set `backwards_compatibility = true` in the settings. It isn't on by itself, because that version has a weaker
+encryption: nobody can simply listen in, but someone who controls the internet connection of such a player (a strange Wi-Fi, for example)
+could disturb what they say, and with a lot of effort find out what they hear, also from others. If that is no problem for you and your
+friends, turn it on. It changes nothing for the connections of players with a newer mod.
+
 ## Settings
 
 The first start makes `plugins/Simple Voice Chat/config.toml`, with an explanation for every setting. Change it and run
@@ -63,6 +93,7 @@ The first start makes `plugins/Simple Voice Chat/config.toml`, with an explanati
 | `enable_groups` | `true` | |
 | `permanent_groups` | none | groups that are always there: `[{ name = "Lobby", type = "open" }]` |
 | `everyone_may_speak` | `true` | `false`: only with the permission `voicechat.speak`. The same for listening and groups |
+| `backwards_compatibility` | `false` | `true`: also players with version 2.5.x of the mod, see [above](#which-versions-work) |
 | `force_voice_chat` | `false` | `true`: nobody can play without the mod |
 | `voice_host` | `""` | if players reach the voice port at another address than the game, for example with a tunnel |
 
@@ -74,8 +105,8 @@ Permissions: `voicechat.speak`, `voicechat.listen`, `voicechat.groups` (only mat
 - **The log says that the plugin is not allowed to take packets**: step 2 is missing, or the port is another one.
 - **The log says that no voice packets of someone arrive**: UDP is blocked between them and you, see step 4. Some hosters give you
   only certain ports; use one of them as `port`.
-- **"Please install version 2.7.x"**: the player has an older or newer mod. For 2.6.x you can set `backwards_compatibility = true`,
-  but read the comment there first.
+- **"Please install version 2.6.x or 2.7.x"**: the player has an older mod, see [which versions work](#which-versions-work). The log
+  says which one it is.
 - **Connected, but silent**: press **V** and look at the microphone in the settings of the mod. `/voicechat status` tells whether
   someone is muted or has the sound off.
 
@@ -84,7 +115,7 @@ Permissions: `voicechat.speak`, `voicechat.listen`, `voicechat.groups` (only mat
 - Bedrock Edition: there is no such mod.
 - Add-ons of the mod for servers (recorders, radios, music discs...). They are written for other servers.
 - Proxies such as Velocity are untested. The voice port has to be reachable by players directly.
-- Versions of the mod before 2.6.
+- Versions of the mod before 2.5.
 - What players say isn't recorded or checked. The server can't stop people from recording with other programs.
 
 ## Build it yourself
@@ -107,6 +138,12 @@ mod does (the first run builds the whole server and takes some minutes):
 cd server-tests
 cargo test
 cargo test --release --test load -- --nocapture --ignored   # what 50 speakers cost
+```
+
+With the plugin ViaVersion they also join with every older version of Minecraft:
+
+```
+GOURD_VIAVERSION=path/to/gourd_viaversion.wasm cargo test --test minecraft -- --ignored
 ```
 
 To try a server alone, let a parrot join, who repeats what it hears after a second (needs `online_mode = false`):

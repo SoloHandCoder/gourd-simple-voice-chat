@@ -3,7 +3,9 @@
 use crate::guard::{Bucket, Window};
 use crate::opus;
 use crate::route::{Person, Sound, hears};
-use crate::wire::{Mic, OLDER, udp};
+use crate::wire::{Mic, OLDEST, VERSION, udp};
+use aes::Aes128;
+use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use gourd_plugin::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -101,13 +103,20 @@ struct Peer {
     nonce: [u8; 12],
     /// Set when the client has shown that packets to there arrive.
     address: Option<SocketAddr>,
-    offers: Vec<(SocketAddr, [u8; 16])>,
+    offers: Vec<Offer>,
     seen: Duration,
     bucket: Bucket,
     window: Window,
     flooding: bool,
     person: Option<Person>,
     test: Option<Test>,
+}
+/// The secret that proves that packets to this address arrive.
+struct Offer {
+    address: SocketAddr,
+    nonce: [u8; 16],
+    /// Before version 21: it came back.
+    proven: bool,
 }
 struct Test {
     id: u32,
@@ -123,7 +132,7 @@ struct Hub {
     main: WorkerHandle,
     socket: UdpSocket,
     peers: Vec<Peer>,
-    /// By what their packets begin with: the connection, or the player in version 20.
+    /// By what their packets begin with: the connection, or the player before version 21.
     index: HashMap<u128, usize>,
     counts: Counts,
     tools: Bucket,
@@ -219,7 +228,7 @@ impl Hub {
         self.reindex();
     }
     fn reindex(&mut self) {
-        let id = |p: &Peer| if p.version == OLDER { p.player } else { p.connection };
+        let id = |p: &Peer| if p.version < VERSION { p.player } else { p.connection };
         self.index = self.peers.iter().enumerate().map(|(i, p)| (id(p), i)).collect();
     }
 
@@ -235,8 +244,7 @@ impl Hub {
             self.counts.foreign += 1;
             return;
         }
-        let opened = sealed.split_first_chunk().and_then(|(nonce, rest)| aes_gcm_decrypt(&p.key, *nonce, &[], rest).ok());
-        let Some(message) = opened else {
+        let Some(message) = p.open(sealed) else {
             self.counts.foreign += 1;
             return;
         };
@@ -254,15 +262,24 @@ impl Hub {
         let r = &mut r;
         match r.u8() {
             Ok(udp::AUTHENTICATE) => {
-                // version 20 repeats what it knows
-                if p.version == OLDER && !(r.uuid().is_ok_and(|u| u == p.player) && r.rest() == p.key) {
+                // older versions repeat what they know
+                let old = p.version < VERSION;
+                if old && !(r.uuid().is_ok_and(|u| u == p.player) && r.rest() == p.key) {
                     return;
                 }
-                let nonce = if p.version == OLDER { vec![] } else { p.offer(from).to_vec() };
-                p.send(self.socket, from, &[&[udp::AUTHENTICATED][..], &nonce].concat());
+                let Offer { nonce, proven, .. } = *p.offer(from);
+                let answer = match (old, proven) {
+                    (false, _) => [&[udp::AUTHENTICATED][..], &nonce].concat(),
+                    // They have no nonce, but send every ping back as it is. That proves the address just as well.
+                    (true, false) => ping(u128::from_be_bytes(nonce), now),
+                    (true, true) => vec![udp::AUTHENTICATED],
+                };
+                p.send(self.socket, from, &answer);
             }
+            Ok(udp::PING) if p.version < VERSION && p.prove(from, r.rest()) => p.send(self.socket, from, &[udp::AUTHENTICATED]),
             Ok(udp::CHECK) => {
-                if p.version != OLDER && !p.offers.iter().any(|(a, nonce)| *a == from && r.rest() == nonce) {
+                let fits = |o: &Offer| if p.version < VERSION { o.proven && r.rest().is_empty() } else { r.rest() == o.nonce };
+                if !p.offers.iter().any(|o| o.address == from && fits(o)) {
                     return;
                 }
                 p.seen = now;
@@ -270,7 +287,7 @@ impl Hub {
                 if p.address.is_none() {
                     p.address = Some(from);
                     // the client asks again if it didn't get our answer
-                    p.offers.retain(|o| o.0 == from);
+                    p.offers.retain(|o| o.address == from);
                     let player = p.player;
                     self.tell(&News::Connected(player));
                 }
@@ -381,7 +398,7 @@ impl Hub {
                 let id = u128::from_be_bytes(random_bytes());
                 t.waiting.insert(id, now);
                 (t.sent, t.last) = (t.sent + 1, now);
-                p.send(self.socket, address, &PacketWriter::new().u8(udp::PING).uuid(id).i64(now.as_millis() as i64).finish());
+                p.send(self.socket, address, &ping(id, now));
             } else if t.waiting.is_empty() || now.saturating_sub(t.last) > TEST_WAIT {
                 let ms = t.total.as_secs_f64() * 1000.0 / t.received.max(1) as f64;
                 done.push(News::Tested { player: p.player, id: t.id, sent: t.sent, received: t.received, ms });
@@ -392,26 +409,52 @@ impl Hub {
     }
 }
 
+fn ping(id: u128, now: Duration) -> Vec<u8> {
+    PacketWriter::new().u8(udp::PING).uuid(id).i64(now.as_millis() as i64).finish()
+}
+
 impl Peer {
-    /// The secret that proves that packets to this address arrive.
-    fn offer(&mut self, to: SocketAddr) -> [u8; 16] {
-        if let Some((_, nonce)) = self.offers.iter().find(|o| o.0 == to) {
-            return *nonce;
-        }
-        if self.offers.len() >= MAX_OFFERS {
-            self.offers.remove(0);
-        }
-        let nonce = random_bytes();
-        self.offers.push((to, nonce));
-        nonce
+    /// The same for an address every time.
+    fn offer(&mut self, address: SocketAddr) -> &mut Offer {
+        let at = self.offers.iter().position(|o| o.address == address).unwrap_or_else(|| {
+            if self.offers.len() >= MAX_OFFERS {
+                self.offers.remove(0);
+            }
+            self.offers.push(Offer { address, nonce: random_bytes(), proven: false });
+            self.offers.len() - 1
+        });
+        &mut self.offers[at]
     }
-    fn send(&mut self, socket: UdpSocket, to: SocketAddr, message: &[u8]) {
+    /// Is this the ping that was sent to there?
+    fn prove(&mut self, from: SocketAddr, ping: &[u8]) -> bool {
+        let offer = self.offers.iter_mut().find(|o| o.address == from && ping.starts_with(&o.nonce));
+        offer.map(|o| o.proven = true).is_some()
+    }
+    fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        if self.version == OLDEST {
+            let (start, rest) = sealed.split_first_chunk::<16>()?;
+            return cbc::Decryptor::<Aes128>::new(&self.key.into(), start.into()).decrypt_padded_vec_mut::<Pkcs7>(rest).ok();
+        }
+        let (nonce, rest) = sealed.split_first_chunk()?;
+        aes_gcm_decrypt(&self.key, *nonce, &[], rest).ok()
+    }
+    /// With what it starts with.
+    fn seal(&mut self, message: &[u8]) -> Option<Vec<u8>> {
+        if self.version == OLDEST {
+            // here nobody may be able to guess it
+            let start: [u8; 16] = random_bytes();
+            let sealed = cbc::Encryptor::<Aes128>::new(&self.key.into(), &start.into()).encrypt_padded_vec_mut::<Pkcs7>(message);
+            return Some([&start[..], &sealed].concat());
+        }
         // the last 8 bytes count
         if let Some(count) = self.nonce.last_chunk_mut::<8>() {
             *count = u64::from_be_bytes(*count).wrapping_add(1).to_be_bytes();
         }
-        let Ok(sealed) = aes_gcm_encrypt(&self.key, self.nonce, &[], message) else { return };
-        let packet = PacketWriter::new().u8(udp::MAGIC).varint((sealed.len() + 12) as i32).bytes(&self.nonce).bytes(&sealed);
+        Some([&self.nonce[..], &aes_gcm_encrypt(&self.key, self.nonce, &[], message).ok()?].concat())
+    }
+    fn send(&mut self, socket: UdpSocket, to: SocketAddr, message: &[u8]) {
+        let Some(sealed) = self.seal(message) else { return };
+        let packet = PacketWriter::new().u8(udp::MAGIC).byte_array(&sealed);
         // a packet that can't be sent is lost, like others on the way
         let _ = socket.send(to, &packet.finish());
     }

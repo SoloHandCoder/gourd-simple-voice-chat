@@ -13,6 +13,9 @@ doctest = false
 
 [dependencies]
 gourd-plugin = { git = "https://github.com/SoloHandCoder/gourd" }
+# for version 2.5.x of the mod; the encryption of all others comes from the server
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
 
 [profile.release]
 opt-level = 3

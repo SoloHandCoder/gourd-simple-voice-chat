@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 use voice::{News, Order, Settings};
-use wire::{GroupType, MOD_NAME, MOD_VERSION, OLDER, State, VERSION, channel};
+use wire::{GroupType, MOD_NAME, OLDER, OLDEST, State, VERSION, channel, mod_version};
 
 const SPEAK: &str = "voicechat.speak";
 const LISTEN: &str = "voicechat.listen";
@@ -212,30 +212,50 @@ impl App {
         }
         self.members.remove(&uuid);
         self.order(&Order::Remove(uuid));
-        self.send_all(channel::REMOVE_STATE, &PacketWriter::new().uuid(uuid).finish());
+        let (id, gone) = (PacketWriter::new().uuid(uuid).finish(), State { uuid, name: player.name(), ..State::default() });
+        for m in self.members.values() {
+            match m.version {
+                // knows only that someone isn't connected
+                Some(OLDEST) => m.send(channel::OLD_STATE, &gone.write(PacketWriter::new(), OLDEST).finish()),
+                Some(_) => m.send(channel::REMOVE_STATE, &id),
+                None => {}
+            }
+        }
         self.clean_groups();
     }
     /// The client said that it has the mod.
     fn begin(&mut self, player: Player, version: i32) {
         let uuid = id_of(player);
-        let fits = version == VERSION || version == OLDER && self.config.backwards_compatibility;
+        let fits = matches!(version, OLDER | VERSION) || version == OLDEST && self.config.backwards_compatibility;
         let Some(m) = self.members.get_mut(&uuid) else { return };
         if m.version.is_some() {
             return; // once is enough
         }
         if !fits {
-            log!("{player} has another version of {MOD_NAME} (protocol {version} instead of {VERSION})");
+            let (theirs, good) = (mod_version(version), self.good_versions());
+            log!("{player} can't use the voice chat: they have {MOD_NAME} {theirs} (protocol {version}), but need {good}");
             // the mod knows this text in the language of the player
             let text = "Your version of the voice chat doesn't work on this server. Please install version %s of %s.";
-            player.message(translated("message.voicechat.incompatible_version", text).arg(format!("&l{MOD_VERSION}")).arg(format!("&l{MOD_NAME}")));
+            player.message(translated("message.voicechat.incompatible_version", text).arg(format!("&l{good}")).arg(format!("&l{MOD_NAME}")));
+            if version == OLDEST {
+                log!("Version {theirs} is let in only with backwards_compatibility = true in config.toml. Read the comment there first.");
+                player.message(format!(
+                    "&7You have {theirs}. Its encryption is weak, so the owner of the server has to allow it. \
+                     Minecraft 1.21.2, 1.21.3 and 1.21.6 have no newer one: take another version of Minecraft, or ask the owner."
+                ));
+            }
             return;
         }
         m.version = Some(version);
         let m = &self.members[&uuid];
         let all = self.members.values().map(|m| &m.state).collect::<Vec<_>>();
-        m.send(channel::STATES, &wire::states(all.into_iter(), version));
+        m.send(if version == OLDEST { channel::OLD_STATES } else { channel::STATES }, &wire::states(all.into_iter(), version));
         self.groups.iter().for_each(|g| m.send(channel::ADD_GROUP, &g.write()));
         self.send_secret(uuid);
+    }
+    /// Those that can connect.
+    fn good_versions(&self) -> &'static str {
+        if self.config.backwards_compatibility { "2.5.x, 2.6.x or 2.7.x" } else { "2.6.x or 2.7.x" }
     }
     /// Gives someone a new key, with which they can connect.
     fn send_secret(&mut self, uuid: u128) {
@@ -355,7 +375,7 @@ impl App {
         }
     }
     fn watch_the_waiting(&mut self) {
-        let (now, port) = (clock(), self.config.port);
+        let (now, port, good) = (clock(), self.config.port, self.good_versions());
         for m in self.members.values_mut() {
             if m.waiting.is_some_and(|w| now.saturating_sub(w) > NO_UDP) {
                 m.waiting = None;
@@ -364,7 +384,7 @@ impl App {
             }
             let time = Duration::from_secs(self.config.login_timeout.into());
             if self.config.force_voice_chat && m.version.is_none() && now.saturating_sub(m.since) > time {
-                m.player.kick(format!("You need the mod {MOD_NAME} {MOD_VERSION} to play here"));
+                m.player.kick(format!("You need the mod {MOD_NAME} {good} to play here"));
             }
         }
         if self.mutes.values().any(|m| m.until.is_some_and(|t| t <= unix_time())) {
@@ -380,7 +400,7 @@ impl App {
         let Some(m) = self.members.get(&uuid) else { return };
         for to in self.members.values() {
             if let Some(v) = to.version {
-                to.send(channel::STATE, &m.state.write(PacketWriter::new(), v).finish());
+                to.send(if v == OLDEST { channel::OLD_STATE } else { channel::STATE }, &m.state.write(PacketWriter::new(), v).finish());
             }
         }
     }
