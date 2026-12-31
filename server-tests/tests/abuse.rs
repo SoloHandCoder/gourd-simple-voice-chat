@@ -79,6 +79,94 @@ fn addresses_are_proven() {
     a.connect();
 }
 
+/// The same for older versions, which know no nonce: they have to answer a ping first.
+#[test]
+fn addresses_are_proven_by_older_versions() {
+    let h = host("backwards_compatibility = true");
+    let mut a = Player::talker(&h, "Alice");
+    for version in [18, 20] {
+        let mut m = Player::join(&h, &format!("Mallory{version}"));
+        m.request(version);
+        m.wait("a secret", |m| m.secret.is_some());
+        m.answers_pings = false;
+        // Mallory pretends to be at the address of a victim, who gets the packets but has no key
+        let victim = stranger(&m);
+        let hello = m.packet(&[&[5][..], &m.hello()].concat());
+        for _ in 0..3 {
+            victim.send(&hello).unwrap();
+            victim.send(&m.packet(&[9])).unwrap();
+            victim.send(&m.packet(&[&[7][..], &[0; 24]].concat())).unwrap();
+            victim.send(&m.packet(&[8])).unwrap();
+        }
+        // the own address is no better without an answer
+        m.send(&[&[5][..], &m.hello()].concat());
+        m.send(&[9]);
+        m.wait("a ping", |m| m.signals.iter().any(|s| s.0 == 7));
+        // that ping is good only for the own address
+        let ping = [&[7][..], &m.signals[0].1].concat();
+        victim.send(&m.packet(&ping)).unwrap();
+        victim.send(&m.packet(&[9])).unwrap();
+        a.sync();
+        a.say(1);
+        a.fence();
+        let status = a.command("voicechat status", "Ignored:");
+        assert!(status.contains("not connected"), "{status}");
+        m.pump();
+        assert!(m.signals.iter().all(|s| s.0 == 7) && m.heard.is_empty(), "{:?}", m.signals);
+        let mut buf = [0; 4096];
+        let mut answers = 0;
+        while let Ok(n) = victim.recv(&mut buf) {
+            // nothing but pings, each smaller than the question
+            assert!(n < hello.len(), "{n}");
+            m.signals.clear();
+            m.got_packet(&buf[..n]);
+            assert_eq!(m.signals[0].0, 7);
+            answers += 1;
+        }
+        assert_eq!(answers, 3);
+        // another key or name in the first packet
+        let mut wrong = m.hello();
+        wrong[20] ^= 1;
+        m.signals.clear();
+        m.send(&[&[5][..], &wrong].concat());
+        m.answers_pings = true;
+        m.connect();
+        // a check with something behind it is none
+        m.signals.clear();
+        m.send(&[9, 0]);
+        a.sync();
+        m.pump();
+        assert!(m.signals.iter().all(|s| s.0 != 10));
+        drop(m);
+        a.sync();
+    }
+}
+
+/// Version 2.5 doesn't notice when a packet was changed on the way, but nothing may break.
+#[test]
+fn changed_packets_of_2_5() {
+    let h = host("backwards_compatibility = true");
+    let mut a = Player::talker(&h, "Alice");
+    let mut m = Player::join(&h, "Mallory");
+    m.request(18);
+    m.connect();
+    a.sync();
+    m.number = 5;
+    let whole = m.packet(&mic(&opus(80, 1), m.number, false));
+    for at in (0..whole.len()).step_by(3) {
+        let mut p = whole.clone();
+        p[at] ^= 0x55;
+        m.raw(&p);
+        m.raw(&whole[..at]);
+    }
+    m.number += 2_000_000;
+    a.sync();
+    a.fence();
+    assert!(a.kicked.is_none());
+    m.number = 100;
+    assert!(hears(&mut a, &mut m).is_some());
+}
+
 #[test]
 fn nonsense() {
     let h = host("");

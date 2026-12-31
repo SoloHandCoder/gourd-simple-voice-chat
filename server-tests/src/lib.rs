@@ -2,6 +2,7 @@
 //! mistake in one of them shows.
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
+use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use gourd_bot::{Bot, TestServer};
 use gourd_data::packet::{play_c2s as c2s, play_s2c as s2c};
 use gourd_protocol::{Nbt, Packet, Reader, Text};
@@ -12,6 +13,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+pub mod old;
 
 const TARGET: &str = "wasm32-unknown-unknown";
 /// A busy computer can be slow.
@@ -118,12 +121,41 @@ pub struct Heard {
     pub at: Instant,
 }
 
-pub struct Player {
-    pub bot: Bot,
+/// What comes over the connection of the game and matters here.
+pub enum Got {
+    Payload,
+    Chat,
+}
+/// The connection of the game, of a player with the server's version of Minecraft or an older one.
+pub trait Line {
+    fn payload(&mut self, channel: &str, data: &[u8]);
+    fn command(&mut self, command: &str);
+    /// Takes what has arrived.
+    fn poll(&mut self, got: &mut dyn FnMut(Got, &[u8])) -> Result<(), String>;
+}
+impl Line for Bot {
+    fn payload(&mut self, channel: &str, data: &[u8]) {
+        self.send(Packet::new(c2s::CUSTOM_PAYLOAD).string(channel).bytes(data));
+    }
+    fn command(&mut self, command: &str) {
+        Bot::command(self, command);
+    }
+    fn poll(&mut self, got: &mut dyn FnMut(Got, &[u8])) -> Result<(), String> {
+        let r = Bot::poll(self, |id, data, _| match id {
+            s2c::CUSTOM_PAYLOAD => got(Got::Payload, data),
+            s2c::SYSTEM_CHAT => got(Got::Chat, data),
+            _ => {}
+        });
+        r.map_err(|e| format!("{e:#}"))
+    }
+}
+
+pub struct Player<L: Line = Bot> {
+    pub bot: L,
     pub name: String,
     pub udp: UdpSocket,
     pub server: SocketAddr,
-    /// 20 behaves like version 2.6 of the mod.
+    /// 20 behaves like version 2.6 of the mod, 18 like 2.5.
     pub version: i32,
     pub secret: Option<Secret>,
     /// How many came.
@@ -140,6 +172,8 @@ pub struct Player {
     pub number: i64,
     /// Answers signs of life.
     pub alive: bool,
+    /// Sends pings back.
+    pub answers_pings: bool,
 }
 
 /// An Opus packet of one 20 ms frame, as far as its shape goes.
@@ -153,6 +187,12 @@ pub fn seal(key: &[u8; 16], message: &[u8]) -> Vec<u8> {
     let sealed = Aes128Gcm::new(key.into()).encrypt(Nonce::from_slice(&nonce), message).unwrap();
     [&nonce[..], &sealed].concat()
 }
+/// Version 2.5 of the mod did it in another way.
+pub fn seal_old(key: &[u8; 16], message: &[u8]) -> Vec<u8> {
+    let start: [u8; 16] = rand::random();
+    let sealed = cbc::Encryptor::<aes::Aes128>::new(key.into(), &start.into()).encrypt_padded_vec_mut::<Pkcs7>(message);
+    [&start[..], &sealed].concat()
+}
 pub fn mic(audio: &[u8], number: i64, whispering: bool) -> Vec<u8> {
     Packet::raw().u8(1).byte_array(audio).i64(number).bool(whispering).buf
 }
@@ -163,7 +203,18 @@ impl Player {
         Self::join_at(host.server.addr, name)
     }
     pub fn join_at(server: SocketAddr, name: &str) -> Self {
-        let bot = Bot::join(server, name).unwrap();
+        Self::with(Bot::join(server, name).unwrap(), server, name)
+    }
+    /// Joins and connects to the voice chat.
+    pub fn talker(host: &Host, name: &str) -> Self {
+        let mut p = Self::join(host, name);
+        p.request(21);
+        p.connect();
+        p
+    }
+}
+impl<L: Line> Player<L> {
+    pub fn with(bot: L, server: SocketAddr, name: &str) -> Self {
         let udp = UdpSocket::bind(if server.ip().is_loopback() { "127.0.0.1:0" } else { "0.0.0.0:0" }).unwrap();
         udp.set_nonblocking(true).unwrap();
         Self {
@@ -183,17 +234,11 @@ impl Player {
             kicked: None,
             number: 0,
             alive: true,
+            answers_pings: true,
         }
     }
-    /// Joins and connects to the voice chat.
-    pub fn talker(host: &Host, name: &str) -> Self {
-        let mut p = Self::join(host, name);
-        p.request(21);
-        p.connect();
-        p
-    }
     pub fn payload(&mut self, channel: &str, data: &[u8]) {
-        self.bot.send(Packet::new(c2s::CUSTOM_PAYLOAD).string(channel).bytes(data));
+        self.bot.payload(channel, data);
     }
     /// Says that it has the mod.
     pub fn request(&mut self, version: i32) {
@@ -214,10 +259,10 @@ impl Player {
         let nonce = self.ask(5, &self.hello(), 6);
         self.ask(9, &nonce, 10);
     }
-    /// What version 20 says in the first packet.
-    fn hello(&self) -> Vec<u8> {
+    /// What versions before 21 say in the first packet.
+    pub fn hello(&self) -> Vec<u8> {
         let s = self.secret.as_ref().unwrap();
-        if self.version == 20 { [&s.player.to_be_bytes()[..], &s.key].concat() } else { vec![] }
+        if self.version < 21 { [&s.player.to_be_bytes()[..], &s.key].concat() } else { vec![] }
     }
     /// Sends this until such an answer comes.
     pub fn ask(&mut self, kind: u8, content: &[u8], answer: u8) -> Vec<u8> {
@@ -250,7 +295,7 @@ impl Player {
     }
     pub fn state(&mut self, muted: bool, disabled: bool) {
         match self.version {
-            20 => self.payload("voicechat:update_state", &[disabled as u8]),
+            ..21 => self.payload("voicechat:update_state", &[disabled as u8]),
             _ => self.payload("voicechat:client_state", &[muted as u8, disabled as u8]),
         }
     }
@@ -276,7 +321,8 @@ impl Player {
     /// The packet around a message.
     pub fn packet(&self, message: &[u8]) -> Vec<u8> {
         let s = self.secret.as_ref().unwrap();
-        let id = if self.version == 20 { s.player } else { s.connection };
+        let id = if self.version < 21 { s.player } else { s.connection };
+        let seal = if self.version == 18 { seal_old } else { seal };
         Packet::raw().u8(255).u128(id).byte_array(&seal(&s.key, message)).buf
     }
     pub fn raw(&self, data: &[u8]) {
@@ -300,15 +346,10 @@ impl Player {
     pub fn pump(&mut self) -> bool {
         let mut payloads = vec![];
         if self.kicked.is_none() {
-            let r = self.bot.poll(|id, data, _| {
-                if [s2c::CUSTOM_PAYLOAD, s2c::SYSTEM_CHAT].contains(&id) {
-                    payloads.push((id, data.to_vec()));
-                }
-            });
-            self.kicked = r.err().map(|e| format!("{e:#}"));
+            self.kicked = self.bot.poll(&mut |kind, data| payloads.push((kind, data.to_vec()))).err();
         }
-        for (id, data) in payloads {
-            if id == s2c::SYSTEM_CHAT {
+        for (kind, data) in payloads {
+            if matches!(kind, Got::Chat) {
                 let nbt = Nbt::read_network(&mut Reader::new(&data)).unwrap().unwrap();
                 self.messages.push(format!("{} {nbt:?}", Text::from_nbt(&nbt).to_plain()));
             } else {
@@ -326,8 +367,15 @@ impl Player {
         some
     }
     fn got_payload(&mut self, channel: &str, mut r: Reader) {
-        let old = self.version == 20;
+        let old = self.version < 21;
         let r = &mut r;
+        // the oldest version has its own names for these
+        let channel = match (channel, self.version) {
+            ("voicechat:player_state", 18) => "voicechat:state",
+            ("voicechat:player_states", 18) => "voicechat:states",
+            ("voicechat:state" | "voicechat:states" | "voicechat:remove_state", 18) => panic!("this version doesn't know {channel}"),
+            _ => channel,
+        };
         match channel {
             "voicechat:secret" => {
                 self.secret = Some(Secret {
@@ -369,7 +417,7 @@ impl Player {
         assert!(r.data.is_empty(), "{channel} has {} bytes too many", r.data.len());
     }
     fn got_state(&mut self, r: &mut Reader) {
-        let (id, state) = if self.version == 20 {
+        let (id, state) = if self.version < 21 {
             let flags = r.bool().unwrap() as u8 * DISABLED + r.bool().unwrap() as u8 * NOT_CONNECTED;
             let (id, name) = (r.u128().unwrap(), r.string(32767).unwrap().into());
             let group = if r.bool().unwrap() { Some(r.u128().unwrap()) } else { None };
@@ -390,16 +438,22 @@ impl Player {
         let n = r.varint().unwrap() as usize;
         let sealed = take(&mut r, n);
         assert!(r.data.is_empty());
-        let cipher = Aes128Gcm::new((&self.secret.as_ref().unwrap().key).into());
-        // from before a new secret
-        let Ok(message) = cipher.decrypt(Nonce::from_slice(&sealed[..12]), &sealed[12..]) else { return };
+        let key = &self.secret.as_ref().unwrap().key;
+        let opened = if self.version == 18 {
+            let cipher = cbc::Decryptor::<aes::Aes128>::new(key.into(), sealed[..16].into());
+            cipher.decrypt_padded_vec_mut::<Pkcs7>(&sealed[16..]).ok()
+        } else {
+            Aes128Gcm::new(key.into()).decrypt(Nonce::from_slice(&sealed[..12]), &sealed[12..]).ok()
+        };
+        // otherwise it is from before a new secret
+        let Some(message) = opened else { return };
         let mut r = Reader::new(&message);
         let kind = r.u8().unwrap();
         if !(2..=4).contains(&kind) {
             if kind == 8 && self.alive {
                 self.send(&[8]);
             }
-            if kind == 7 {
+            if kind == 7 && self.answers_pings {
                 self.send(&message); // back as it is
             }
             self.signals.push((kind, message[1..].to_vec()));
@@ -489,11 +543,11 @@ fn optional(p: Packet, text: Option<&str>) -> Packet {
 
 /// One speaks, and this returns what the other hears of it, if anything.
 #[track_caller]
-pub fn hears(ear: &mut Player, mouth: &mut Player) -> Option<Heard> {
+pub fn hears<A: Line, B: Line>(ear: &mut Player<A>, mouth: &mut Player<B>) -> Option<Heard> {
     hears_as(ear, mouth, false)
 }
 #[track_caller]
-pub fn hears_as(ear: &mut Player, mouth: &mut Player, whispering: bool) -> Option<Heard> {
+pub fn hears_as<A: Line, B: Line>(ear: &mut Player<A>, mouth: &mut Player<B>, whispering: bool) -> Option<Heard> {
     ear.pump();
     ear.heard.clear();
     let audio = mouth.speak(rand::random(), whispering);

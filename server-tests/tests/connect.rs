@@ -36,10 +36,14 @@ fn without_the_mod_and_with_another_version() {
     let mut plain = Player::join(&h, "Plain");
     let mut old = Player::join(&h, "Old");
     old.request(18);
-    let text = old.message("2.7.x");
+    let text = old.message("2.6.x or 2.7.x");
     assert!(text.contains("message.voicechat.incompatible_version") && text.contains("Simple Voice Chat"), "{text}");
-    old.request(20);
-    old.message("2.7.x");
+    old.message("You have 2.5.x. Its encryption is weak");
+    for other in [17, 19, 22, -1] {
+        old.messages.clear();
+        old.request(other);
+        old.message("2.6.x or 2.7.x");
+    }
 
     let mut a = Player::talker(&h, "Alice");
     assert_eq!(a.state_of("Plain").unwrap().flags, NOT_CONNECTED);
@@ -104,19 +108,90 @@ fn reloads() {
     assert!(hears(&mut a, &mut b).is_some());
 }
 
-#[test]
-fn version_20() {
-    let h = host("backwards_compatibility = true");
-    let mut old = Player::join(&h, "Old");
-    old.request(20);
+/// Someone with an older mod, with Alice, who has the newest.
+fn with_older(h: &Host, version: i32) {
+    let mut old = Player::join(h, "Old");
+    old.request(version);
     old.connect();
-    let mut a = Player::talker(&h, "Alice");
+    let mut a = Player::talker(h, "Alice");
     a.sync();
     assert!(hears(&mut old, &mut a).is_some() && hears(&mut a, &mut old).is_some());
-    let g = old.create_group("Mixed", None, 0);
+    assert!(hears_as(&mut old, &mut a, true).unwrap().whispering && hears_as(&mut a, &mut old, true).unwrap().whispering);
+    a.bot.command("voicechat test Old");
+    a.wait("the end of the test", |a| {
+        old.pump(); // which answers
+        a.messages.iter().any(|m| m.contains("20 of 20 packets came back"))
+    });
+    let g = old.create_group("Mixed", Some("pw"), 0);
     a.wait("the group", |a| a.state_of("Old").is_some_and(|s| s.group == Some(g)));
+    assert_eq!(a.join_group(g, Some("pw")), (Some(g), false));
+    old.wait("Alice in it", |o| o.state_of("Alice").is_some_and(|s| s.group == Some(g)));
+    a.sync();
+    assert_eq!(hears(&mut old, &mut a).unwrap().kind, 3);
     old.state(false, true);
     a.wait("the state", |a| a.state_of("Old").is_some_and(|s| s.flags == DISABLED | IN_GROUP));
+    old.state(false, false);
+
+    // no sign of life
+    old.alive = false;
+    old.wait("a new secret", |o| {
+        a.pump();
+        o.secrets == 2
+    });
+    old.alive = true;
+    old.connect();
+    a.sync();
+    assert!(hears(&mut old, &mut a).is_some() && hears(&mut a, &mut old).is_some());
+
+    // someone leaves
+    let id = a.id();
+    drop(a);
+    old.wait("Alice to leave", |o| match version {
+        18 => o.states[&id].flags & NOT_CONNECTED != 0 && o.states[&id].name == "Alice",
+        _ => !o.states.contains_key(&id),
+    });
+}
+#[test]
+fn version_20() {
+    with_older(&host(""), 20);
+}
+#[test]
+fn version_18() {
+    // only with this setting, see its comment
+    with_older(&host("backwards_compatibility = true"), 18);
+}
+#[test]
+fn three_versions_together() {
+    let h = host("backwards_compatibility = true");
+    let mut a = Player::talker(&h, "New");
+    let [mut b, mut c] = [("Older", 20), ("Oldest", 18)].map(|(name, version)| {
+        let mut p = Player::join(&h, name);
+        p.request(version);
+        p.connect();
+        p
+    });
+    a.sync();
+    assert!(hears(&mut b, &mut c).is_some() && hears(&mut c, &mut b).is_some());
+    assert!(hears(&mut a, &mut c).is_some() && hears(&mut c, &mut a).is_some());
+    a.bot.command("plugin reload Simple Voice Chat");
+    for p in [&mut a, &mut b, &mut c] {
+        p.wait("a new secret", |p| p.secrets == 2);
+        p.connect();
+    }
+    a.sync();
+    assert!(hears(&mut a, &mut b).is_some() && hears(&mut b, &mut c).is_some());
+}
+#[test]
+fn voice_host_that_is_a_port() {
+    let h = host("backwards_compatibility = true\nvoice_host = \"4321\"");
+    for (version, port) in [(20, false), (18, true)] {
+        let mut p = Player::join(&h, &format!("V{version}"));
+        p.request(version);
+        p.wait("a secret", |p| p.secret.is_some());
+        let s = p.secret.clone().unwrap();
+        // the oldest one knows only hosts, so it is told that this is the port
+        assert_eq!((s.voice_host.as_str(), s.port == 4321), (if port { "" } else { "4321" }, port));
+    }
 }
 
 #[test]
