@@ -14,7 +14,7 @@ This is an independent plugin. It has nothing to do with the makers of the mod a
 
 ## Install
 
-1. Get `simple_voice_chat.wasm` ([build it](#build-it-yourself)) and put it into the folder `plugins` next to your server.
+1. Download `simple_voice_chat.wasm` from the [release page](https://github.com/SoloHandCoder/gourd-simple-voice-chat/releases/latest) (or [build it](#build-it-yourself)) and put it into the folder `plugins` next to your server.
 2. Add this to the end of `gourd.toml`. It allows the plugin to take voices from the internet:
 
    ```toml

@@ -1,0 +1,38 @@
+# Builds the plugin and makes a draft release of it. Only by hand: Actions > Release > Run workflow.
+# For a new version, change `version` in Cargo.toml first. A draft is replaced, a published release never.
+name: Release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      FILE: simple_voice_chat.wasm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+          cargo build --release --target wasm32-unknown-unknown
+      - name: Make a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)".*/\1/p' Cargo.toml)
+          tag="v$version"
+          state=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$state" = false ]; then
+            echo "::error::$tag is published already. Change the version in Cargo.toml."
+            exit 1
+          fi
+          if [ "$state" = true ]; then gh release delete "$tag" --yes; fi
+          cp "target/wasm32-unknown-unknown/release/$FILE" .
+          sha256sum "$FILE"
+          notes="Put \`$FILE\` into the folder \`plugins\` of your [Gourd](https://github.com/SoloHandCoder/gourd) server. The [README](https://github.com/$GITHUB_REPOSITORY#install) says what else to do."
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Simple Voice Chat $version" --notes "$notes" "$FILE"
