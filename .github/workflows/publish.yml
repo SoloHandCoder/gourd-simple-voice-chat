@@ -1,0 +1,37 @@
+# Makes a finished draft release public. Only by hand: Actions > Publish > Run workflow, after Release has made the draft.
+name: Publish
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version of the draft, for example 0.3.0
+        required: true
+      notes:
+        description: What is new. Empty keeps the text of the draft
+permissions:
+  contents: write
+concurrency:
+  group: release
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          tag="v${VERSION#v}"
+          state=$(gh release view "$tag" --json isDraft,assets --jq '"\(.isDraft) \(.assets | length > 0)"' || echo none)
+          if [ "$state" != "true true" ]; then
+            echo "::error::There is no draft of $tag with files. Run the workflow Release first."
+            exit 1
+          fi
+          options=(--draft=false)
+          if [ -n "$NOTES" ]; then options+=(--notes "$NOTES"); fi
+          # a test version such as 1.0.0-beta isn't offered as an update
+          case "$tag" in *-*) options+=(--prerelease) ;; *) options+=(--latest) ;; esac
+          gh release edit "$tag" "${options[@]}"
+          echo "Published: $GITHUB_SERVER_URL/$GH_REPO/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
